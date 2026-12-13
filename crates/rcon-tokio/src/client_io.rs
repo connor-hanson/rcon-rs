@@ -38,7 +38,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RconClient<S> {
     /// - The id of the packet that was written, or an error if the write failed or timed out.
     pub(crate) async fn write_packet(&mut self, packet_type: PacketType, body: &str) -> Result<i32, RconError> {
         let id = self.alloc_id();
-        let buf = build_packet(id, packet_type.clone(), body)?;
+        let buf = build_packet(id, packet_type.clone(), body, self.client_config.limits())?;
         timeout(self.client_config.io_timeout, self.stream.write_all(&buf))
             .await
             .map_err(|_| RconError::Timeout)??;
@@ -48,11 +48,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RconClient<S> {
 
     pub(crate) async fn read_packet(&mut self) -> Result<Packet, RconError> {
         log::debug!("Waiting for packet...");
-        let res = timeout(self.client_config.io_timeout, read_packet(&mut self.stream))
+        let res = timeout(self.client_config.io_timeout, read_packet(&mut self.stream, self.client_config.limits()))
             .await
             .map_err(|_| RconError::Timeout)?;
 
-        log::debug!("Received packet: {:?}", res);
+        match &res {
+            Ok(pkt) => log::debug!("Received {:?} packet with id {:?}, body {} bytes", pkt.packet_type, pkt.id, pkt.body.len()),
+            Err(e) => log::debug!("Failed to read packet: {:?}", e),
+        }
         return res;
     }
 }
@@ -82,7 +85,7 @@ mod tests {
         let pw = "pw";
 
         let id = client.write_packet(ptype.clone(), pw).await.unwrap();
-        let expected = build_packet(id, ptype, pw).unwrap();
+        let expected = build_packet(id, ptype, pw, crate::client_config::PacketLimits::STANDARD).unwrap();
 
         let mut received: Vec<u8> = vec![0u8; expected.len()];
         server_stream.read_exact(&mut received).await.unwrap();
@@ -99,7 +102,7 @@ mod tests {
         let pw = "";
 
         let id = client.write_packet(ptype.clone(), pw).await.unwrap();
-        let expected = build_packet(id, ptype, pw).unwrap();
+        let expected = build_packet(id, ptype, pw, crate::client_config::PacketLimits::STANDARD).unwrap();
 
         let mut received: Vec<u8> = vec![0u8; expected.len()];
         server_stream.read_exact(&mut received).await.unwrap();
@@ -112,7 +115,7 @@ mod tests {
         let (client_stream, mut server_stream) = duplex(MAX_BUF_SIZE);
         let mut client = RconClient::new(client_stream);
 
-        let bytes = build_packet(123, PacketType::ServerDataAuthResponse, "ok").unwrap();
+        let bytes = build_packet(123, PacketType::ServerDataAuthResponse, "ok", crate::client_config::PacketLimits::STANDARD).unwrap();
         server_stream.write_all(&bytes).await.unwrap();
 
         let packet = client.read_packet().await.unwrap();

@@ -7,6 +7,8 @@ pub struct RconClient<S> {
     pub(crate) stream: S,
     pub(crate) next_id: i32,
     pub(crate) client_config: RconClientConfig,
+    /// Set when a failed exchange may have left a partial packet on the stream.
+    pub(crate) broken: bool,
 }
 
 impl<S> RconClient<S> {
@@ -14,7 +16,8 @@ impl<S> RconClient<S> {
         RconClient {
             stream,
             next_id: DEFAULT_NEXT_ID,
-            client_config: RconClientConfig::default()
+            client_config: RconClientConfig::default(),
+            broken: false,
         }
     }
 
