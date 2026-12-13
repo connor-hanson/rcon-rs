@@ -9,14 +9,17 @@
 //! | Size      | i32 (LE)  | 4 bytes       |
 //! | ID        | i32 (LE)  | 4 bytes       |
 //! | Type      | i32 (LE)  | 4 bytes       |
-//! | Body      | String    | 1..4086 bytes |
+//! | Body      | String    | see below     |
 //! | Empty Str | String    | 1 byte        |
 //! | --------- | --------- | ------------- |
-//! 
+//!
+//! Size limits come from [`PacketLimits`]: the Valve spec allows packets up to 4096 bytes
+//! and command bodies up to 511 bytes, while Factorio accepts and sends single packets
+//! far larger than that.
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::{common::PacketType, errors::RconError};
+use crate::{client_config::PacketLimits, common::PacketType, errors::RconError};
 
 #[derive(Debug)]
 pub struct Packet {
@@ -34,9 +37,6 @@ const NULL_STRING_TERMINATOR_SIZE: usize = 1;
 const MINIMUM_PAYLOAD_SIZE: usize =
     ID_FIELD_SIZE + TYPE_FIELD_SIZE + EMPTY_PACKET_BODY_SIZE + NULL_STRING_TERMINATOR_SIZE;
 
-const MAXIMUM_PACKET_SIZE: usize = 4096;
-const MAXIMUM_PAYLOAD_SIZE: usize = MAXIMUM_PACKET_SIZE - SIZE_FIELD_SIZE;
-const MAXIMUM_BODY_SIZE: usize = 511;
 
 fn assert_null_terminated_body(packet: &Vec<u8>) -> Result<(), RconError> {
     let raw_body = &packet[8..];
@@ -61,15 +61,19 @@ fn assert_null_terminated_body(packet: &Vec<u8>) -> Result<(), RconError> {
 ///   - Max packet size = 4096
 ///   - Packet Structure: [Size: 4bytes, ID: 4bytes, Type: 4bytes, Body:0..4086bytes, terminating string: 1byte]
 /// 
-pub fn build_packet(id: i32, kind: PacketType, body: &str) -> Result<Vec<u8>, RconError> {
+pub fn build_packet(id: i32, kind: PacketType, body: &str, limits: PacketLimits) -> Result<Vec<u8>, RconError> {
     let body_bytes = body.as_bytes();
     let payload_size: usize = MINIMUM_PAYLOAD_SIZE + body_bytes.len();
 
-    if payload_size > MAXIMUM_PAYLOAD_SIZE {
-        return Err(RconError::Protocol(format!("[WRITE] payload size is too large: {}", payload_size)));
+    if payload_size > limits.max_payload {
+        return Err(RconError::Protocol(format!(
+            "[WRITE] payload size is too large: {} bytes (limit {})", payload_size, limits.max_payload
+        )));
     }
-    if body.len() > MAXIMUM_BODY_SIZE {
-        return Err(RconError::Protocol(format!("[WRITE] packet body exceeds 511 chars: {}", body.len())))
+    if body.len() > limits.max_body {
+        return Err(RconError::Protocol(format!(
+            "[WRITE] packet body exceeds {} bytes: {}", limits.max_body, body.len()
+        )))
     }
 
     let total_size = SIZE_FIELD_SIZE + payload_size;
@@ -91,15 +95,20 @@ pub fn build_packet(id: i32, kind: PacketType, body: &str) -> Result<Vec<u8>, Rc
 }
 
 /// Read a packet according to the valve docs specifications. 
-pub async fn read_packet<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Packet, RconError> {
+/// A declared size above `limits.max_payload` is rejected before the body is read.
+pub async fn read_packet<S: AsyncRead + Unpin>(stream: &mut S, limits: PacketLimits) -> Result<Packet, RconError> {
     let mut size_bytes = [0u8; 4];
     stream.read_exact(&mut size_bytes).await?;
-    let size = i32::from_le_bytes(size_bytes) as usize;
+    let declared = i32::from_le_bytes(size_bytes);
 
-    if size < MINIMUM_PAYLOAD_SIZE {
-        return Err(RconError::Protocol(format!("[READ] packet size too small: {}", size)));
-    } else if size > MAXIMUM_PACKET_SIZE {
-        return Err(RconError::Protocol(format!("[READ] packet size too large: {}", size)));
+    if declared < MINIMUM_PAYLOAD_SIZE as i32 {
+        return Err(RconError::Protocol(format!("[READ] packet size too small: {}", declared)));
+    }
+    let size = declared as usize;
+    if size > limits.max_payload {
+        return Err(RconError::Protocol(format!(
+            "[READ] packet size too large: {} (limit {})", size, limits.max_payload
+        )));
     }
 
     let mut payload = vec![0u8; size];
@@ -109,7 +118,8 @@ pub async fn read_packet<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Packet,
 
     let id = i32::from_le_bytes(payload[0..4].try_into().unwrap());
     let kind_i32 = i32::from_le_bytes(payload[4..8].try_into().unwrap());
-    let packet_type = PacketType::from_i32(kind_i32, false);
+    let packet_type = PacketType::try_from_i32(kind_i32, false)
+        .ok_or_else(|| RconError::Protocol(format!("[READ] unknown packet type: {}", kind_i32)))?;
 
     let raw_body = &payload[8..];
     let end = raw_body.iter()
@@ -135,7 +145,7 @@ mod tests {
         let body = "hi";
 
         // Act
-        let pkt = build_packet(id, packet_type.clone(), body).unwrap();
+        let pkt = build_packet(id, packet_type.clone(), body, PacketLimits::STANDARD).unwrap();
 
         // Assert: compute expected bytes
         let kind_i32: i32 = packet_type.into();
@@ -164,7 +174,7 @@ mod tests {
         let packet_type = PacketType::ServerDataAuth;
         let body = "";
 
-        let pkt = build_packet(id, packet_type, body).unwrap();
+        let pkt = build_packet(id, packet_type, body, PacketLimits::STANDARD).unwrap();
 
         let expected_size = (MINIMUM_PAYLOAD_SIZE + 0) as i32;
         assert_eq!(i32::from_le_bytes(pkt[0..4].try_into().unwrap()), expected_size);
@@ -178,10 +188,10 @@ mod tests {
         let kind = PacketType::ServerDataAuth;
 
         // This body makes size == MAX_PACKET_SIZE + 1
-        let body_len = MAXIMUM_PAYLOAD_SIZE - MINIMUM_PAYLOAD_SIZE + 1;
+        let body_len = PacketLimits::STANDARD.max_payload - MINIMUM_PAYLOAD_SIZE + 1;
         let body = "a".repeat(body_len);
 
-        let result = build_packet(id, kind, &body);
+        let result = build_packet(id, kind, &body, PacketLimits::STANDARD);
 
         assert!(matches!(result, Err(RconError::Protocol(_))));
     }
@@ -192,10 +202,10 @@ mod tests {
         let packet_type = PacketType::ServerDataAuth;
         let body = "hello";
 
-        let bytes = build_packet(id, packet_type.clone(), body).unwrap();
+        let bytes = build_packet(id, packet_type.clone(), body, PacketLimits::STANDARD).unwrap();
         let mut cur = Cursor::new(bytes);
 
-        let pkt = read_packet(&mut cur).await.unwrap();
+        let pkt = read_packet(&mut cur, PacketLimits::STANDARD).await.unwrap();
 
         assert_eq!(pkt.id, id);
         assert_eq!(pkt.packet_type, packet_type);
@@ -204,7 +214,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_packet_rejects_declared_size_over_max() {
-        let declared_size = (MAXIMUM_PACKET_SIZE as i32) + 1;
+        let declared_size = (PacketLimits::STANDARD.max_payload as i32) + 1;
         let id: i32 = 1;
         let type_i32: i32 = PacketType::ServerDataAuth.into();
 
@@ -216,7 +226,7 @@ mod tests {
         bytes.extend_from_slice(&[0,0]);
 
         let mut cur = Cursor::new(bytes);
-        let err = read_packet(&mut cur).await.unwrap_err();
+        let err = read_packet(&mut cur, PacketLimits::STANDARD).await.unwrap_err();
         
         assert!(matches!(err, RconError::Protocol(_)));
     }
@@ -226,7 +236,8 @@ mod tests {
         let mut bytes = build_packet(
             1, 
             PacketType::ServerDataAuth, 
-            "hello"
+            "hello",
+            PacketLimits::STANDARD,
         ).unwrap();
 
         let n = bytes.len();
@@ -234,8 +245,50 @@ mod tests {
         bytes[n - 1] = 2;
 
         let mut cur = Cursor::new(bytes);
-        let err = read_packet(&mut cur).await.unwrap_err();
+        let err = read_packet(&mut cur, PacketLimits::STANDARD).await.unwrap_err();
 
+        assert!(matches!(err, RconError::Protocol(_)));
+    }
+
+    #[test]
+    fn build_packet_standard_rejects_body_over_511_bytes() {
+        let body = "a".repeat(512);
+        let result = build_packet(1, PacketType::ServerDataExecCommand, &body, PacketLimits::STANDARD);
+        assert!(matches!(result, Err(RconError::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn factorio_limits_round_trip_a_2mb_body() {
+        let body = "x".repeat(2 * 1024 * 1024);
+        let bytes = build_packet(7, PacketType::ServerDataExecCommand, &body, PacketLimits::FACTORIO).unwrap();
+        let mut cur = Cursor::new(bytes);
+        let pkt = read_packet(&mut cur, PacketLimits::FACTORIO).await.unwrap();
+        assert_eq!(pkt.id, 7);
+        assert_eq!(pkt.body.len(), body.len());
+    }
+
+    #[test]
+    fn build_packet_factorio_rejects_body_over_cap() {
+        let body = "a".repeat(PacketLimits::FACTORIO.max_payload);
+        let result = build_packet(1, PacketType::ServerDataExecCommand, &body, PacketLimits::FACTORIO);
+        assert!(matches!(result, Err(RconError::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn read_packet_rejects_negative_size() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(-5i32).to_le_bytes());
+        let mut cur = Cursor::new(bytes);
+        let err = read_packet(&mut cur, PacketLimits::FACTORIO).await.unwrap_err();
+        assert!(matches!(err, RconError::Protocol(_)));
+    }
+
+    #[tokio::test]
+    async fn read_packet_rejects_unknown_packet_type() {
+        let mut bytes = build_packet(1, PacketType::ServerDataResponseValue, "hi", PacketLimits::STANDARD).unwrap();
+        bytes[8..12].copy_from_slice(&99i32.to_le_bytes());
+        let mut cur = Cursor::new(bytes);
+        let err = read_packet(&mut cur, PacketLimits::STANDARD).await.unwrap_err();
         assert!(matches!(err, RconError::Protocol(_)));
     }
 

@@ -1,7 +1,7 @@
 use std::io::Write;
 
 use clap::Parser;
-use rcon_tokio::RconClientConfig;
+use rcon_tokio::{RconClientConfig, RconMode};
 use tokio::net::TcpStream;
 
 use env_logger::Env;
@@ -42,6 +42,11 @@ struct Args {
 
     #[arg(long, action = clap::ArgAction::SetTrue)]
     auto_reconnect: bool,
+
+    /// Use Factorio mode: one packet per command (no 511-byte split),
+    /// large replies, no idle wait and no automatic resend
+    #[arg(long, action = clap::ArgAction::SetTrue)]
+    factorio: bool,
 }
 
 async fn run_cli(mut client: RconClient<TcpStream>, show_responses: bool) -> rustyline::Result<()> {
@@ -145,7 +150,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         server_config.host.clone(),
         server_config.port.clone(),
         server_config.password.clone(),
-    ).auto_reconnect(args.auto_reconnect);
+    )
+    .auto_reconnect(args.auto_reconnect)
+    .mode(if args.factorio { RconMode::Factorio } else { RconMode::Standard });
 
     let mut client = RconClient::connect(rcon_client_config).await?;
 

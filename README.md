@@ -56,6 +56,15 @@ Example:
 rcon-cli --address 127.0.0.1 --port 27015 --password mypassword
 ```
 
+### Factorio
+
+Pass `--factorio` when talking to a Factorio server. Commands are then sent as one packet
+however long they are (up to 16 MiB), large replies are accepted, and a command is never resent:
+
+```bash
+rcon-cli --address 127.0.0.1 --port 27015 --password mypassword --factorio -c "/sc rcon.print(game.tick)"
+```
+
 ### One-Shot Mode
 
 Execute a single command and exit:
